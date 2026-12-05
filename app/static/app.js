@@ -112,7 +112,10 @@ function renderEntriesTable(res) {
       <td><span class="fh-cell" title="${esc(e.fh)}">${esc(shortFh)}</span>
           <button class="btn ghost small copy-fh" data-fh="${esc(e.fh)}">复制</button></td>
       <td>${esc(e.attributes.size)} B</td>
-      <td><button class="btn small primary read-fh" data-fh="${esc(e.fh)}" data-name="${esc(e.name)}">读正文</button></td>`;
+      <td><div class="btn-cell-btns">
+        <button class="btn small primary read-fh" data-fh="${esc(e.fh)}" data-name="${esc(e.name)}">读正文</button>
+        <button class="btn small warn sa-fill" data-name="${esc(e.name)}">SETATTR</button>
+      </div></td>`;
     tbody.appendChild(tr);
   }
   tbody.querySelectorAll(".read-fh").forEach((btn) => {
@@ -123,6 +126,13 @@ function renderEntriesTable(res) {
   });
   tbody.querySelectorAll(".copy-fh").forEach((btn) => {
     btn.addEventListener("click", () => copyText(btn.dataset.fh));
+  });
+  tbody.querySelectorAll(".sa-fill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("sa-name").value = btn.dataset.name;
+      $("setattr-card").scrollIntoView?.({ behavior: "smooth", block: "start" });
+      saLookup().catch((e) => toast(e.message, "err"));
+    });
   });
 }
 
@@ -217,6 +227,408 @@ async function readHandle(fh) {
   }
 }
 
+/* ------------------------------------------------------------- SETATTR */
+const saState = { fh: null, name: null, attrs: null };
+
+function attrTime(t) {
+  return t ? `${t.seconds}.${String(t.nanoseconds ?? 0).padStart(9, "0")}` : "—";
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+async function rpcSetattr(payload) {
+  // SETATTR 的 NFS 级错误（10002/5/22）HTTP 仍 200；额度不足是 HTTP 413。
+  // 这里不使用会对 !ok 抛错的 api()，把 HTTP 状态与 JSON 一并返回给渲染层。
+  const resp = await fetch("/api/nfs/setattr", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  let data = null;
+  try { data = await resp.json(); } catch (_) { /* non-json */ }
+  return { http: resp.status, data: data || { ok: false, error: `HTTP ${resp.status}` } };
+}
+
+async function saLookup() {
+  const name = $("sa-name").value.trim();
+  if (!name) { toast("请先填写文件名", "err"); return null; }
+  $("sa-lookup-state").textContent = `LOOKUP ${name} …`;
+  const res = await rpcLookup(name);
+  if (res.ok === false) {
+    saState.fh = null; saState.attrs = null;
+    $("sa-lookup-state").innerHTML = `<span style="color:var(--bad)">LOOKUP 失败：${esc(res.status_name || "")}（${esc(res.status)}）</span>`;
+    $("sa-attr-summary").innerHTML = `<div class="error-box">${esc(res.error || "LOOKUP 失败")}</div>`;
+    toast(`LOOKUP 失败：${res.error}`, "err");
+    return null;
+  }
+  const e = res.entry;
+  const a = e.attributes;
+  saState.fh = e.fh; saState.name = e.name; saState.attrs = a;
+  // 守卫 ctime 与目标 mtime 默认都取“所见”值；用户可改守卫模拟失配、改 mtime 填归档时间。
+  $("sa-guard-sec").value = a.ctime.seconds;
+  $("sa-guard-nsec").value = a.ctime.nanoseconds;
+  $("sa-mtime-sec").value = a.mtime.seconds;
+  $("sa-mtime-nsec").value = a.mtime.nanoseconds;
+  $("sa-lookup-state").innerHTML = `已载入 <strong>${esc(e.name)}</strong> · fileid/inode <code>${esc(e.fileid)}</code> · ${a.size} B`;
+  $("sa-attr-summary").innerHTML = `
+    <span class="chip" title="${esc(e.fh)}">fh ${esc(e.fh.slice(0, 14))}…${esc(e.fh.slice(-8))}
+      <button class="btn ghost small" id="sa-copy-fh" type="button">复制</button></span>
+    <span class="chip">size: ${a.size} B</span>
+    <span class="chip">mtime: ${attrTime(a.mtime)}</span>
+    <span class="chip">ctime: ${attrTime(a.ctime)}</span>`;
+  $("sa-copy-fh").addEventListener("click", () => copyText(e.fh));
+  return res;
+}
+
+function attrTablePair(before, after, highlight) {
+  const rows = [
+    ["type", "类型", (a) => `${a.type} (code=${a.type_code})`],
+    ["size", "字节长度 size", (a) => `${a.size} B`],
+    ["mode", "权限 mode", (a) => `${a.mode_octal}（${a.mode}）`],
+    ["mtime", "mtime（秒.纳秒）", (a) => attrTime(a.mtime)],
+    ["ctime", "ctime（秒.纳秒）", (a) => attrTime(a.ctime)],
+    ["fileid", "fileid / inode", (a) => String(a.fileid)],
+  ];
+  let html = `<table class="attr-table"><thead><tr><th>属性</th><th>操作开始（实际）</th><th>操作结束（实际）</th></tr></thead><tbody>`;
+  for (const [key, label, fmt] of rows) {
+    const bv = before ? fmt(before) : "—";
+    const av = after ? fmt(after) : "—";
+    const changed = before && after && JSON.stringify(before[key]) !== JSON.stringify(after[key]);
+    const cls = changed ? (highlight === "restored" ? "attr-restored" : "attr-changed") : "";
+    html += `<tr class="${cls}"><td>${label}</td><td class="mono">${esc(bv)}</td><td class="mono after">${esc(av)}</td></tr>`;
+  }
+  html += `</tbody></table>`;
+  return html;
+}
+
+function attrTableSingle(attrs, caption) {
+  const rows = [
+    ["type", "类型", (a) => `${a.type} (code=${a.type_code})`],
+    ["size", "字节长度 size", (a) => `${a.size} B`],
+    ["mode", "权限 mode", (a) => `${a.mode_octal}（${a.mode}）`],
+    ["mtime", "mtime（秒.纳秒）", (a) => attrTime(a.mtime)],
+    ["ctime", "ctime（秒.纳秒）", (a) => attrTime(a.ctime)],
+    ["fileid", "fileid / inode", (a) => String(a.fileid)],
+  ];
+  let html = `<h3>${esc(caption)}</h3><table class="attr-table"><thead><tr><th>属性</th><th>实际值</th></tr></thead><tbody>`;
+  for (const [, label, fmt] of rows) {
+    html += `<tr><td>${label}</td><td class="mono">${esc(fmt(attrs))}</td></tr>`;
+  }
+  return html + `</tbody></table>`;
+}
+
+function stagingHtml(st) {
+  if (!st) return "";
+  const peak = Number(st.peak_bytes || 0);
+  const quota = Number(st.quota_bytes || 0);
+  const mem = Number(st.peak_memory_bytes || 0);
+  const disk = Number(st.peak_disk_bytes || 0);
+  const pct = quota > 0 ? Math.min(100, (peak / quota) * 100) : 0;
+  const memW = peak > 0 ? (mem / peak) * 100 : 0;
+  const diskW = peak > 0 ? (disk / peak) * 100 : 0;
+  return `
+    <div class="staging-box">
+      <div class="staging-meter">
+        <span>暂存实际峰值 <strong>${peak} B</strong> / 额度 ${quota} B（${pct.toFixed(1)}%）</span>
+        <div class="staging-track" title="内存峰值 ${mem}B + 磁盘峰值 ${disk}B">
+          <div class="staging-mem" style="width:${memW}%"></div>
+          <div class="staging-disk" style="width:${diskW}%"></div>
+        </div>
+        <span>${st.released ? "操作结束已释放 ✅" : "暂存占用中"}</span>
+      </div>
+      <div class="staging-legend">
+        <span><i style="background:#7aa2ff"></i>内存峰值 ${mem} B</span>
+        <span><i style="background:#f0b35e"></i>磁盘峰值 ${disk} B${st.spilled_to_disk ? "（超出内存阈值，落盘）" : "（全部驻留内存）"}</span>
+        <span>释放后内存 ${st.memory_bytes_now ?? 0} B / 磁盘临时文件 ${st.disk_bytes_now ?? 0} B</span>
+      </div>
+    </div>`;
+}
+
+function renderSaResult(data, http) {
+  const box = $("sa-result");
+  const tag = $("setattr-status-tag");
+  const raw = JSON.stringify(data, null, 2);
+  let banner = "";
+  let body = "";
+  if (data.ok === true) {
+    tag.textContent = "SETATTR 成功";
+    tag.style.color = "var(--ok)";
+    banner = `<div class="sa-banner ok">✅ <strong>NFS3_OK（0）· SETATTR 完成</strong><br>${esc(data.message || "")}</div>`;
+    body = attrTablePair(data.before_attributes, data.after_attributes)
+      + stagingHtml(data.staging)
+      + `<p class="hint">长度核对：size_verified=${data.verification?.size_verified}；mtime 核对：mtime_verified=${data.verification?.mtime_verified}；`
+      + `句柄不变：handle_preserved=${data.handle_preserved}（fileid=${data.after_attributes?.fileid}）。${esc(data.atomicity || "")}</p>`;
+  } else if (data.status === 10002) {
+    tag.textContent = "NFS3ERR_NOT_SYNC 拒绝";
+    tag.style.color = "var(--bad)";
+    banner = `<div class="sa-banner bad">❌ <strong>${esc(data.status_name || "NFS3ERR_NOT_SYNC")}（${esc(data.status)}）</strong><br>${esc(data.error || "")}<br>`
+      + `<span class="hint">${esc(data.next_action || "重新 LOOKUP 后用新 ctime 重试")}</span></div>`;
+    body = attrTableSingle(data.current_attributes || {}, "拒绝时文件的当前实际属性（SETATTR 未做任何写操作）")
+      + `<div class="sa-grid">
+          <label class="sa-field"><span>请求携带的守卫 ctime</span><code>${esc(attrTime(data.guard_ctime))}</code></label>
+          <label class="sa-field"><span>当前实际 ctime</span><code>${esc(attrTime(data.current_ctime))}</code></label>
+        </div>`;
+  } else if (data.rolled_back) {
+    tag.textContent = "注入故障 · 已回滚";
+    tag.style.color = "var(--warn)";
+    const rv = data.rollback_verify || {};
+    banner = `<div class="sa-banner warn">↩️ <strong>SETATTR 失败并已回滚（${esc(data.status_name || "NFS3ERR_IO")}）</strong><br>${esc(data.error || "")}</div>`;
+    body = `<div class="reader-meta">
+        <span class="chip">size 恢复 ${rv.size_match ? "✅" : "❌"} ${esc(rv.size)}/${esc(rv.expected_size)}</span>
+        <span class="chip">正文逐字节一致 ${rv.content_match ? "✅" : "❌"}</span>
+        <span class="chip">mtime 纳秒一致 ${rv.mtime_match ? "✅" : "❌"} ${esc(attrTime({ seconds: rv.mtime_seconds, nanoseconds: rv.mtime_nanoseconds }))}</span>
+      </div>`
+      + attrTablePair(data.before_attributes, data.after_attributes, "restored")
+      + stagingHtml(data.staging);
+  } else if (http === 413 || data.nfs_status === 28 || data.status === 28) {
+    tag.textContent = "暂存额度不足";
+    tag.style.color = "var(--warn)";
+    banner = `<div class="sa-banner warn">🚫 <strong>暂存额度不足，操作在改动前拒绝（HTTP ${http} / NFS3ERR_NOSPC=28）</strong><br>${esc(data.error || "")}</div>`;
+    body = `<p class="hint">可调大「暂存正文字节上限」后重试；额度按本次请求填写，内存缓冲与磁盘临时文件合计记账。</p>`;
+  } else {
+    tag.textContent = data.status_name || (http ? `HTTP ${http}` : "失败");
+    tag.style.color = "var(--bad)";
+    banner = `<div class="sa-banner bad">❌ <strong>${esc(data.status_name || `HTTP ${http}`)}${data.status != null ? `（${esc(data.status)}）` : ""}</strong><br>${esc(data.error || "请求失败")}</div>`;
+    if (data.before_attributes || data.after_attributes) {
+      body = attrTablePair(data.before_attributes, data.after_attributes, data.rolled_back ? "restored" : "");
+    }
+  }
+  box.innerHTML = banner + body
+    + `<details class="sa-raw" open><summary>完整 SETATTR 回包 JSON（含请求/前后属性/暂存统计）</summary><pre class="raw">${esc(raw)}</pre></details>`;
+}
+
+async function saSubmit() {
+  if (!saState.fh) { toast("请先点「LOOKUP 载入」取得句柄与 ctime", "err"); return; }
+  const quota = Number($("sa-quota").value);
+  if (!Number.isInteger(quota) || quota < 0) { toast("暂存额度必须是非负整数字节", "err"); return; }
+  const guardSec = Number($("sa-guard-sec").value);
+  const guardNsec = Number($("sa-guard-nsec").value || 0);
+  if (!Number.isInteger(guardSec) || guardSec < 0 || guardSec > 4294967295) { toast("守卫 ctime 秒必须是 uint32 整数", "err"); return; }
+  if (!Number.isInteger(guardNsec) || guardNsec < 0 || guardNsec >= 1e9) { toast("守卫 ctime 纳秒必须在 0..999999999", "err"); return; }
+  const payload = {
+    fh: saState.fh,
+    guard_ctime: { seconds: guardSec, nanoseconds: guardNsec },
+    staging_quota_bytes: quota,
+    fail_mtime: $("sa-fail-mtime").checked,
+  };
+  const msecRaw = $("sa-mtime-sec").value.trim();
+  if (msecRaw !== "") {
+    const msec = Number(msecRaw);
+    const mnsec = Number($("sa-mtime-nsec").value || 0);
+    if (!Number.isInteger(msec) || msec < 0 || msec > 4294967295 || !Number.isInteger(mnsec) || mnsec < 0 || mnsec >= 1e9) {
+      toast("mtime 秒/纳秒范围不合法", "err"); return;
+    }
+    payload.mtime = { seconds: msec, nanoseconds: mnsec };
+  }
+  const sizeRaw = $("sa-size").value.trim();
+  if (sizeRaw !== "") {
+    const sz = Number(sizeRaw);
+    if (!Number.isInteger(sz) || sz < 0) { toast("新长度必须是非负整数", "err"); return; }
+    payload.size = sz;
+  }
+  if (payload.size === undefined && payload.mtime === undefined) {
+    toast("请至少填写新长度或目标 mtime 之一", "err"); return;
+  }
+  const btn = $("btn-sa-submit");
+  btn.disabled = true;
+  btn.textContent = "SETATTR 执行中…";
+  try {
+    const { http, data } = await rpcSetattr(payload);
+    renderSaResult(data, http);
+    if (data.ok) toast("SETATTR 成功：长度/mtime 已按归档记录修正", "ok");
+    else if (data.status === 10002) toast("NFS3ERR_NOT_SYNC：ctime 条件失效，当前文件保留", "err");
+    else if (data.rolled_back) toast("注入的 mtime 故障已触发，文件已回滚", "warn");
+    else toast(data.error || `SETATTR 失败 HTTP ${http}`, "err");
+    refreshState();
+  } catch (e) {
+    $("sa-result").innerHTML = `<div class="sa-banner bad">请求异常：${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⚙ 执行 SETATTR（带 ctime 守卫）";
+  }
+}
+
+async function runSetattrSelfTest() {
+  const tl = $("sa-timeline");
+  tl.innerHTML = "";
+  const btn = $("btn-sa-selftest");
+  btn.disabled = true;
+  btn.textContent = "自检执行中…";
+  const checks = [];
+  const check = (name, ok, detail = "") => {
+    checks.push({ name, ok });
+    addTlStep(tl, `${ok ? "✅" : "❌"} ${name}`, ok ? "ok" : "bad", detail);
+  };
+  const quietRemove = async (name) => {
+    try { await api("/api/ops/remove", { method: "POST", body: { name } }); } catch (_) { /* 不存在即可 */ }
+  };
+  try {
+    addTlStep(tl, "SETATTR 三分支自检开始", "info",
+      "使用专用文件 sa-guard / sa-roll / sa-ext / sa-quota，每轮先删后建，结束自动 REMOVE；不触碰 a/b/c/d。");
+    for (const n of ["sa-guard.txt", "sa-roll.txt", "sa-ext.txt", "sa-quota.txt"]) await quietRemove(n);
+
+    // ---------- A. 等长覆盖后的旧 ctime 条件 -> NOT_SYNC ----------
+    const g0Prefix = "SA-GUARD-ORIG-";
+    const g0 = g0Prefix + "g".repeat(200 - g0Prefix.length);
+    const g1Prefix = "SA-GUARD-OVERWRITE-";
+    const g1 = g1Prefix + "x".repeat(200 - g1Prefix.length);
+    await api("/api/ops/create", { method: "POST", body: { name: "sa-guard.txt", content: g0 } });
+    const lkG0 = await rpcLookup("sa-guard.txt");
+    const fhG = lkG0.entry.fh;
+    const ctG0 = lkG0.entry.attributes.ctime;
+    check("A0 两个版本都是 200 字节（等长覆盖前提）",
+      new TextEncoder().encode(g0).length === 200 && new TextEncoder().encode(g1).length === 200,
+      `g0=${new TextEncoder().encode(g0).length}B, g1=${new TextEncoder().encode(g1).length}B`);
+    await api("/api/ops/write", { method: "POST", body: { name: "sa-guard.txt", content: g1 } });
+    const mtAfterWrite = (await rpcLookup("sa-guard.txt")).entry.attributes.mtime;
+    const rA = await rpcSetattr({
+      fh: fhG,
+      guard_ctime: { seconds: ctG0.seconds, nanoseconds: ctG0.nanoseconds },
+      size: 99,
+      mtime: { seconds: 1700000000, nanoseconds: 111222333 },
+      staging_quota_bytes: 1048576,
+    });
+    const dA = rA.data;
+    check("A1 等长覆盖后旧 ctime 条件返回 NFS3ERR_NOT_SYNC(10002)",
+      dA.ok === false && dA.status === 10002,
+      `${dA.status_name || ""}（${dA.status}）— ${dA.error || ""}`);
+    const lkA = await rpcLookup("sa-guard.txt");
+    const rdA = await rpcRead(fhG);
+    check("A2 拒绝后当前文件保留：200B、内容是覆盖版、mtime 仍是覆盖写入时（归档值未生效）",
+      lkA.entry.attributes.size === 200
+      && (rdA.text_utf8 || "") === g1
+      && lkA.entry.attributes.mtime.seconds === mtAfterWrite.seconds
+      && lkA.entry.attributes.mtime.nanoseconds === mtAfterWrite.nanoseconds
+      && lkA.entry.attributes.mtime.seconds !== 1700000000,
+      `size=${lkA.entry.attributes.size}, mtime=${attrTime(lkA.entry.attributes.mtime)}`);
+    addTlStep(tl, "A · NOT_SYNC 回包（含当前实际属性）", "bad", dA.error, dA);
+
+    // ---------- B. 缩短后模拟 mtime 失败 -> 回滚 ----------
+    const r0 = "SA-ROLL-原始正文-marker-" + "回".repeat(40);
+    await api("/api/ops/create", { method: "POST", body: { name: "sa-roll.txt", content: r0 } });
+    const lkR = await rpcLookup("sa-roll.txt");
+    const fhR = lkR.entry.fh;
+    const ctR = lkR.entry.attributes.ctime;
+    const sizeR0 = lkR.entry.attributes.size;
+    const mtR0 = lkR.entry.attributes.mtime;
+    const shortTo = sizeR0 - 47;
+    const rB = await rpcSetattr({
+      fh: fhR,
+      guard_ctime: { seconds: ctR.seconds, nanoseconds: ctR.nanoseconds },
+      size: shortTo,
+      mtime: { seconds: 1699999000, nanoseconds: 987654321 },
+      fail_mtime: true,
+      staging_quota_bytes: 1048576,
+    });
+    const dB = rB.data;
+    check("B1 注入「长度后设 mtime 失败」：返回失败 status=5 且 rolled_back=true",
+      dB.ok === false && dB.status === 5 && dB.rolled_back === true,
+      `status=${dB.status} ${dB.status_name || ""}；${dB.error || ""}`);
+    check("B2 回包回滚核对：size_match / content_match / mtime_match 全 true",
+      dB.rollback_verify && dB.rollback_verify.size_match && dB.rollback_verify.content_match && dB.rollback_verify.mtime_match,
+      JSON.stringify(dB.rollback_verify));
+    const lkRB = await rpcLookup("sa-roll.txt");
+    const rdRB = await rpcRead(fhR);
+    check("B3 原句柄经 LOOKUP/READ 复核：句柄不变，大小/UTF-8 正文/mtime 秒纳秒与操作开始逐字一致",
+      lkRB.entry.fh === fhR
+      && lkRB.entry.attributes.size === sizeR0
+      && (rdRB.text_utf8 || "") === r0
+      && lkRB.entry.attributes.mtime.seconds === mtR0.seconds
+      && lkRB.entry.attributes.mtime.nanoseconds === mtR0.nanoseconds,
+      `size=${lkRB.entry.attributes.size}/${sizeR0}; mtime=${attrTime(lkRB.entry.attributes.mtime)} vs ${attrTime(mtR0)}`);
+    check("B4 暂存峰值=原长且操作结束 released=true",
+      dB.staging && dB.staging.peak_bytes === sizeR0 && dB.staging.released === true,
+      JSON.stringify(dB.staging));
+    addTlStep(tl, "B · 缩短后 mtime 注入失败的回滚回包（前后属性 + 回滚核对 + 暂存）", "warn", dB.error, dB);
+
+    // ---------- C. 扩长成功：前缀保留、扩长读零、原句柄可用 ----------
+    const e0 = "SA-EXT-扩长前缀-0123456789";
+    const e0Bytes = new TextEncoder().encode(e0);
+    const P = e0Bytes.length;
+    const NEW = P + 24;
+    await api("/api/ops/create", { method: "POST", body: { name: "sa-ext.txt", content: e0 } });
+    const lkE = await rpcLookup("sa-ext.txt");
+    const fhE = lkE.entry.fh;
+    const ctE = lkE.entry.attributes.ctime;
+    const rC = await rpcSetattr({
+      fh: fhE,
+      guard_ctime: { seconds: ctE.seconds, nanoseconds: ctE.nanoseconds },
+      size: NEW,
+      mtime: { seconds: 1700000123, nanoseconds: 456789012 },
+      staging_quota_bytes: 1048576,
+    });
+    const dC = rC.data;
+    check("C1 扩长 SETATTR 成功：status=0，size/mtime 服务端核对通过",
+      dC.ok === true && dC.status === 0 && dC.verification?.size_verified === true
+      && dC.verification?.mtime_verified === true,
+      dC.message || JSON.stringify(dC).slice(0, 220));
+    const rdC = await api("/api/nfs/read", { method: "POST", body: { fh: fhE, offset: 0, count: NEW + 8 } });
+    const got = b64ToBytes(rdC.data_b64);
+    const expected = new Uint8Array(NEW);
+    expected.set(e0Bytes, 0);
+    let zerosOk = got.length === NEW;
+    if (zerosOk) {
+      for (let i = 0; i < NEW; i++) if (got[i] !== expected[i]) { zerosOk = false; break; }
+    }
+    check("C2 原句柄 READ：前缀逐字节保留，扩长的 24 字节全部读为 0",
+      rdC.ok === true && zerosOk,
+      `READ ${got.length}B；扩展段=${Array.from(got.slice(P)).map((b) => b.toString(16).padStart(2, "0")).join(" ")}`);
+    const lkE2 = await rpcLookup("sa-ext.txt");
+    check("C3 LOOKUP 同句柄/同 inode，after 属性 size=" + NEW + " 且 mtime 秒+纳秒精确",
+      lkE2.entry.fh === fhE && lkE2.entry.fileid === lkE.entry.fileid
+      && lkE2.entry.attributes.size === NEW
+      && lkE2.entry.attributes.mtime.seconds === 1700000123
+      && lkE2.entry.attributes.mtime.nanoseconds === 456789012,
+      `fhSame=${lkE2.entry.fh === fhE}; mtime=${attrTime(lkE2.entry.attributes.mtime)}`);
+    check("C4 成功回包附前后实际属性与暂存峰值/释放",
+      dC.before_attributes?.size === P && dC.after_attributes?.size === NEW
+      && dC.staging?.peak_bytes === P && dC.staging?.released === true,
+      `before=${dC.before_attributes?.size} after=${dC.after_attributes?.size} peak=${dC.staging?.peak_bytes}`);
+    addTlStep(tl, "C · 扩长 SETATTR 成功回包（前后属性对照）", "ok", dC.message, dC);
+    renderSaResult(dC, 200);
+
+    // ---------- D. 额度不足提前拒绝 ----------
+    const qContent = "Q".repeat(200 * 1024);
+    await api("/api/ops/create", { method: "POST", body: { name: "sa-quota.txt", content: qContent } });
+    const lkQ = await rpcLookup("sa-quota.txt");
+    const ctQ = lkQ.entry.attributes.ctime;
+    const rD = await rpcSetattr({
+      fh: lkQ.entry.fh,
+      guard_ctime: { seconds: ctQ.seconds, nanoseconds: ctQ.nanoseconds },
+      size: 10,
+      mtime: { seconds: 1, nanoseconds: 1 },
+      staging_quota_bytes: 1024,
+    });
+    const dD = rD.data;
+    check("D1 额度 1 KiB < 整文暂存需求 200 KiB：HTTP 413 且 nfs_status=28(NOSPC)，提前拒绝",
+      rD.http === 413 && dD.nfs_status === 28,
+      `http=${rD.http} nfs_status=${dD.nfs_status}；${dD.error || ""}`);
+    const lkQ2 = await rpcLookup("sa-quota.txt");
+    check("D2 额度拒绝后文件保持 200 KiB，未发生任何改动",
+      lkQ2.entry.attributes.size === 200 * 1024, `size=${lkQ2.entry.attributes.size}`);
+    addTlStep(tl, "D · 暂存额度不足提前拒绝", "warn", dD.error, dD);
+
+    for (const n of ["sa-guard.txt", "sa-roll.txt", "sa-ext.txt", "sa-quota.txt"]) await quietRemove(n);
+    addTlStep(tl, "清理完成", "info", "4 个专用自检文件已 REMOVE；a/b/c/d 与既有扫描状态不受影响。");
+
+    const pass = checks.every((c) => c.ok);
+    addConclusion(tl, pass,
+      `SETATTR 自检 ${checks.filter((c) => c.ok).length}/${checks.length} 项通过：`
+      + "A 等长覆盖后 NOT_SYNC 拒绝并保留当前文件；B 缩短后 mtime 注入失败并回滚大小/正文/mtime；"
+      + "C 扩长前缀保留+零填充+原句柄可用；D 额度不足提前拒绝。");
+  } catch (e) {
+    addTlStep(tl, "SETATTR 自检执行异常", "bad", e.stack || String(e));
+    addConclusion(tl, false, `自检脚本异常：${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🧪 SETATTR 三分支自检（等长覆盖拒绝 · 缩短后失败回滚 · 扩长零填充）";
+    refreshState();
+  }
+}
+
 /* ------------------------------------------------------------- state panel */
 async function refreshState() {
   try {
@@ -246,6 +658,16 @@ async function refreshState() {
           <div class="hint">${esc(sn.created_at)} · 创建于 gen=${sn.dir_version_at_create} · 冻结 ${sn.count} 条：${esc(sn.names.join(", "))}</div>`;
         snap.appendChild(div);
       }
+    }
+
+    const stgBox = $("staging-status");
+    if (stgBox && s.staging) {
+      const st = s.staging;
+      stgBox.innerHTML = `<strong>SETATTR 暂存区</strong> <code>${esc(st.staging_dir)}</code><br>`
+        + `默认额度 ${st.quota_default_bytes} B · 内存/落盘阈值 ${st.spill_threshold_bytes} B · `
+        + `当前临时文件 ${st.disk_temp_files} 个 / ${st.disk_bytes_now} B<br>`
+        + `上次操作峰值 <strong>${st.last_peak_bytes} B</strong>${st.last_spilled_to_disk ? "（曾落盘）" : "（内存）"}`
+        + `；每次 SETATTR 结束即释放。`;
     }
 
     const ev = $("event-list");
@@ -514,6 +936,39 @@ function init() {
     } catch (err) { toast(err.message, "err"); }
   });
   $("btn-refresh-state").addEventListener("click", refreshState);
+
+  // ------------------------------------------------------- SETATTR 面板接线
+  if (CFG.staging_quota_default_bytes) {
+    $("sa-quota").value = CFG.staging_quota_default_bytes;
+  }
+  $("btn-sa-lookup").addEventListener("click", () => {
+    saLookup().catch((e) => toast(e.message, "err"));
+  });
+  $("sa-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); saLookup().catch((err) => toast(err.message, "err")); }
+  });
+  $("btn-sa-submit").addEventListener("click", () => {
+    saSubmit().catch((e) => toast(e.message, "err"));
+  });
+  $("btn-sa-selftest").addEventListener("click", () => {
+    runSetattrSelfTest().catch((e) => {
+      addTlStep($("sa-timeline"), "SETATTR 自检异常", "bad", e.stack || String(e));
+    });
+  });
+  document.querySelectorAll(".sa-quota-preset").forEach((b) => {
+    b.addEventListener("click", () => { $("sa-quota").value = b.dataset.quota; });
+  });
+  $("btn-sa-now").addEventListener("click", () => {
+    const d = new Date();
+    $("sa-mtime-sec").value = Math.floor(d.getTime() / 1000);
+    $("sa-mtime-nsec").value = 0;
+  });
+  $("btn-sa-keep-mtime").addEventListener("click", () => {
+    if (!saState.attrs) { toast("请先 LOOKUP 载入文件属性", "err"); return; }
+    $("sa-mtime-sec").value = saState.attrs.mtime.seconds;
+    $("sa-mtime-nsec").value = saState.attrs.mtime.nanoseconds;
+    toast("mtime 已填为 LOOKUP 所见值（秒+纳秒）", "ok");
+  });
 
   $("btn-run-selected").addEventListener("click", async () => {
     const tl = $("timeline");

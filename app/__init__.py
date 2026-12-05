@@ -30,6 +30,8 @@ def create_app() -> Flask:
         seed_dir=seed_dir,
         default_policy=os.environ.get("NFS_SCAN_POLICY", "strict"),
         page_size=int(os.environ.get("NFS_PAGE_SIZE", "2")),
+        staging_quota=int(os.environ.get("NFS_STAGING_QUOTA", "1048576")),
+        staging_spill=int(os.environ.get("NFS_STAGING_SPILL_BYTES", "65536")),
     )
 
     from . import server  # noqa: E402  (延迟导入，避免循环)

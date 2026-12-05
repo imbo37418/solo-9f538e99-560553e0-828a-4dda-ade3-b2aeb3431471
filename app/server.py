@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from flask import Flask, jsonify, render_template, request
 
-from .nfs_sim import NfsError, SimHttpError
+from .nfs_sim import NfsError, SimHttpError, parse_guard_ctime
 
 
 def _body() -> dict:
@@ -132,6 +132,47 @@ def register_routes(app: Flask) -> None:
         except SimHttpError as exc:
             return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status
 
+    @app.post("/api/nfs/setattr")
+    def api_setattr():
+        """NFSv3 SETATTR(2)：带 ctime 守卫设置 size/mtime；NFS 错误 HTTP 仍 200。"""
+        b = _body()
+        try:
+            guard = parse_guard_ctime(b)
+            mtime = b.get("mtime")
+            if mtime is None and b.get("mtime_seconds") is not None:
+                mtime = {
+                    "seconds": b.get("mtime_seconds"),
+                    "nanoseconds": b.get("mtime_nanoseconds", 0),
+                }
+            result = sim.setattr(
+                fh_hex=b.get("fh", "") or b.get("fh_hex", ""),
+                guard_ctime=guard,
+                size=b.get("size"),
+                mtime=mtime,
+                fail_mtime=bool(b.get("fail_mtime", False)),
+                staging_quota_bytes=b.get("staging_quota_bytes", b.get("quota_bytes")),
+            )
+            return jsonify({"ok": True, **result})
+        except NfsError as exc:
+            # NOT_SYNC(10002) / IO(5，含注入故障回滚) / INVAL(22) 等：
+            # RPC 成功、NFS 回复携带错误状态；details 展开前后属性/回滚/暂存统计。
+            payload = {
+                "ok": False,
+                "procedure": "SETATTR",
+                "status": exc.nfs_status,
+                "status_name": exc.status_name,
+                "error": str(exc),
+            }
+            payload.update(exc.details)
+            return jsonify(payload), 200
+        except SimHttpError as exc:
+            # 额度不足等操作级错误：HTTP 4xx，体仍带 nfs_status（如 NFS3ERR_NOSPC=28）。
+            return (
+                jsonify({"ok": False, "procedure": "SETATTR", "error": str(exc),
+                         "nfs_status": exc.nfs_status, "http_status": exc.http_status}),
+                exc.http_status,
+            )
+
     # ------------------------------------------------------------- mutations
     @app.post("/api/ops/rename")
     def api_rename():
@@ -160,6 +201,15 @@ def register_routes(app: Flask) -> None:
         b = _body()
         try:
             result = sim.write_file(b.get("name", ""), b.get("content", ""))
+            return jsonify(result)
+        except SimHttpError as exc:
+            return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status
+
+    @app.post("/api/ops/remove")
+    def api_remove():
+        b = _body()
+        try:
+            result = sim.remove_file(b.get("name", ""))
             return jsonify(result)
         except SimHttpError as exc:
             return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status

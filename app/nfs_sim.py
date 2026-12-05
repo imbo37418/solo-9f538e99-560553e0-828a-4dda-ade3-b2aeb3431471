@@ -32,7 +32,9 @@ import base64
 import json
 import os
 import shutil
+import stat
 import struct
+import tempfile
 import threading
 import time
 import uuid
@@ -54,12 +56,24 @@ NFS3ERR_EXIST = 17
 NFS3ERR_NOTDIR = 20
 NFS3ERR_ISDIR = 21
 NFS3ERR_INVAL = 22
+NFS3ERR_FBIG = 27
+NFS3ERR_NOSPC = 28
+NFS3ERR_ROFS = 30
 NFS3ERR_NAMETOOLONG = 63
 NFS3ERR_NOTEMPTY = 66
+NFS3ERR_DQUOT = 69
 NFS3ERR_STALE = 70
 NFS3ERR_BADHANDLE = 10001
+# RFC 1813：SETATTR 的 sattrguard3.ctime 守卫与当前 ctime 不一致时返回 10002。
+# 备份恢复场景里“LOOKUP 所见 ctime”就是这个守卫；查询后文件被任何改动
+# （含等长覆盖写）更新过 ctime，旧条件必须收到 NOT_SYNC 且文件保持现状。
+NFS3ERR_NOT_SYNC = 10002
 NFS3ERR_BAD_COOKIE = 10003
-NFS3ERR_NOTSUPP = 10008
+NFS3ERR_NOTSUPP = 10004
+NFS3ERR_TOOMANYARGS = 10005
+NFS3ERR_SERVERFAULT = 10006
+NFS3ERR_BADTYPE = 10007
+NFS3ERR_JUKEBOX = 10008
 
 NFS_STATUS_NAME: dict[int, str] = {
     NFS3_OK: "NFS3_OK",
@@ -71,12 +85,21 @@ NFS_STATUS_NAME: dict[int, str] = {
     NFS3ERR_NOTDIR: "NFS3ERR_NOTDIR",
     NFS3ERR_ISDIR: "NFS3ERR_ISDIR",
     NFS3ERR_INVAL: "NFS3ERR_INVAL",
+    NFS3ERR_FBIG: "NFS3ERR_FBIG",
+    NFS3ERR_NOSPC: "NFS3ERR_NOSPC",
+    NFS3ERR_ROFS: "NFS3ERR_ROFS",
     NFS3ERR_NAMETOOLONG: "NFS3ERR_NAMETOOLONG",
     NFS3ERR_NOTEMPTY: "NFS3ERR_NOTEMPTY",
+    NFS3ERR_DQUOT: "NFS3ERR_DQUOT",
     NFS3ERR_STALE: "NFS3ERR_STALE",
     NFS3ERR_BADHANDLE: "NFS3ERR_BADHANDLE",
+    NFS3ERR_NOT_SYNC: "NFS3ERR_NOT_SYNC",
     NFS3ERR_BAD_COOKIE: "NFS3ERR_BAD_COOKIE",
     NFS3ERR_NOTSUPP: "NFS3ERR_NOTSUPP",
+    NFS3ERR_TOOMANYARGS: "NFS3ERR_TOOMANYARGS",
+    NFS3ERR_SERVERFAULT: "NFS3ERR_SERVERFAULT",
+    NFS3ERR_BADTYPE: "NFS3ERR_BADTYPE",
+    NFS3ERR_JUKEBOX: "NFS3ERR_JUKEBOX",
 }
 
 # ---------------------------------------------------------------------------
@@ -114,14 +137,41 @@ DEFAULT_PAGE_SIZE = 2
 MAX_PAGE_SIZE = 8
 MAX_READ_BYTES = 4 * 1024 * 1024
 
+# ---------------------------------------------------------------------------
+# SETATTR 暂存区（备份恢复的整文安全备份，内存 + 磁盘合计额度）
+# ---------------------------------------------------------------------------
+# 网页表单默认额度：1 MiB（演练样例文件都很小，自测时可手动调小到 1 KiB
+# 以观察“额度不足提前拒绝”）。
+DEFAULT_STAGING_QUOTA = 1024 * 1024
+# 单个暂存块不超过 64 KiB 时留在内存（计入 memory_bytes）；
+# 超过则写到 state_dir/staging 下的临时文件（计入 disk_bytes）。
+DEFAULT_STAGING_SPILL_BYTES = 64 * 1024
+# 表单允许填写的额度上限，避免误填天文数字（64 MiB 对演练足够）。
+MAX_STAGING_QUOTA = 64 * 1024 * 1024
+# SETATTR 新长度的演练保护上限（扩长靠 truncate 零洞，本身不占数据块）。
+MAX_SETATTR_SIZE_BYTES = 64 * 1024 * 1024
+STAGING_DIRNAME = "staging"
+
+# SETATTR 时间字段（RFC 1813 nfstime3：seconds + nseconds，均为 uint32 语义）
+NSEC_PER_SECOND = 1_000_000_000
+UINT32_MASK = (1 << 32) - 1
+
 
 class NfsError(Exception):
     """NFS 过程级错误：RPC 本身成功，NFS 回复携带非 0 status（如 BAD_COOKIE）。"""
 
-    def __init__(self, nfs_status: int, message: str):
+    def __init__(
+        self,
+        nfs_status: int,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.nfs_status = nfs_status
         self.status_name = NFS_STATUS_NAME.get(nfs_status, f"NFS3ERR_{nfs_status}")
+        # 结构化附随信息（如 NOT_SYNC 时的当前属性、SETATTR 回滚后的属性与暂存峰值），
+        # 由 HTTP 路由原样放进 JSON 回复。
+        self.details = details or {}
 
 
 class SimHttpError(Exception):
@@ -131,6 +181,10 @@ class SimHttpError(Exception):
         super().__init__(message)
         self.http_status = http_status
         self.nfs_status = nfs_status
+
+
+class _InjectedSetattrFault(Exception):
+    """SETATTR 故障注入钩子：模拟“长度已改、设置 mtime 失败”。仅由 fail_mtime 触发。"""
 
 
 def now_iso() -> str:
@@ -197,6 +251,74 @@ def _nfs_time(st: os.stat_result) -> dict[str, int]:
     }
 
 
+def _ctime_tuple(st: os.stat_result) -> tuple[int, int]:
+    """ctime 的 (seconds, nanoseconds)，直接取 st_ctime_ns 以保留纳秒精度。"""
+    ns = int(st.st_ctime_ns)
+    return ns // NSEC_PER_SECOND, ns % NSEC_PER_SECOND
+
+
+def _mtime_tuple(st: os.stat_result) -> tuple[int, int]:
+    ns = int(st.st_mtime_ns)
+    return ns // NSEC_PER_SECOND, ns % NSEC_PER_SECOND
+
+
+def parse_nfs_time3(value: Any, field: str) -> tuple[int, int] | None:
+    """把网页/脚本传入的时间解析为 NFSv3 nfstime3 的 (seconds, nanoseconds)。
+
+    接受：
+      - {"seconds": 1700000000, "nanoseconds": 123456789}（主格式，秒+纳秒）
+      - [seconds, nanoseconds] / (seconds, nanoseconds)
+      - 纯整数秒（纳秒记 0）
+    非法值抛 NFS3ERR_INVAL（HTTP 信封里体现为 NFS 状态码 22）。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):  # bool 是 int 子类，显式拒绝
+        raise NfsError(NFS3ERR_INVAL, f"{field} 时间格式非法: {value!r}")
+    if isinstance(value, int):
+        sec, nsec = value, 0
+    elif isinstance(value, dict):
+        if "seconds" not in value:
+            raise NfsError(NFS3ERR_INVAL, f"{field} 缺少 seconds 字段")
+        sec = value.get("seconds")
+        nsec = value.get("nanoseconds", value.get("nseconds", 0))
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        sec, nsec = value[0], value[1]
+    else:
+        raise NfsError(
+            NFS3ERR_INVAL,
+            f"{field} 时间必须是 {{'seconds': int, 'nanoseconds': int}} 或 [秒, 纳秒]，实际 {value!r}",
+        )
+    try:
+        sec_i = int(sec)
+        nsec_i = int(nsec)
+    except (TypeError, ValueError) as exc:
+        raise NfsError(NFS3ERR_INVAL, f"{field} 的秒/纳秒必须是整数: {exc}") from exc
+    if sec_i < 0 or sec_i > UINT32_MASK:
+        raise NfsError(NFS3ERR_INVAL, f"{field}.seconds={sec_i} 超出 uint32 范围 [0, 4294967295]")
+    if nsec_i < 0 or nsec_i >= NSEC_PER_SECOND:
+        raise NfsError(
+            NFS3ERR_INVAL,
+            f"{field}.nanoseconds={nsec_i} 必须在 [0, 999999999]（纳秒部分不允许进位到秒）",
+        )
+    return sec_i, nsec_i
+
+
+def parse_guard_ctime(payload: dict[str, Any]) -> tuple[int, int] | None:
+    """从 SETATTR 请求里取 ctime 守卫：优先嵌套 guard_ctime/ctime，其次扁平字段。"""
+    for key in ("guard_ctime", "ctime_guard", "ctime"):
+        if key in payload and payload[key] is not None:
+            return parse_nfs_time3(payload[key], f"sattrguard3.{key}")
+    flat = {}
+    if payload.get("ctime_seconds") is not None:
+        flat["seconds"] = payload.get("ctime_seconds")
+        flat["nanoseconds"] = payload.get("ctime_nanoseconds", 0)
+    if payload.get("guard_seconds") is not None:
+        flat["seconds"] = payload.get("guard_seconds")
+        flat["nanoseconds"] = payload.get("guard_nanoseconds", 0)
+    return parse_nfs_time3(flat if flat else None, "sattrguard3.ctime")
+
+
 def _attr_dict(st: os.stat_result) -> dict[str, Any]:
     import stat as stat_mod
 
@@ -238,6 +360,206 @@ class Snapshot:
     scan_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
 
+class StagingQuotaError(Exception):
+    """暂存额度不足：在任何文件改动之前抛出，调用方映射为 HTTP 413 + NFS3ERR_NOSPC。"""
+
+    def __init__(self, required: int, quota: int, used: int = 0):
+        self.required = required
+        self.quota = quota
+        self.used = used
+        super().__init__(
+            f"额外暂存正文额度不足：本次需要 {required} 字节，额度上限 {quota} 字节"
+            f"（当前已占用 {used} 字节，内存与磁盘合计）；操作在修改文件前已拒绝"
+        )
+
+
+class StagedBlob:
+    """一块暂存正文：小数据驻留内存，大数据落盘为 state/staging 下的临时文件。"""
+
+    def __init__(
+        self,
+        data: bytes | None,
+        tmp_path: Path | None,
+        size: int,
+        memory_bytes: int,
+        disk_bytes: int,
+    ) -> None:
+        self._data = data
+        self.tmp_path = tmp_path
+        self.size = size
+        self.memory_bytes = memory_bytes
+        self.disk_bytes = disk_bytes
+        self.released = False
+
+    def read(self) -> bytes:
+        if self._data is not None:
+            return self._data
+        assert self.tmp_path is not None
+        return self.tmp_path.read_bytes()
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        self._data = None
+        if self.tmp_path is not None:
+            try:
+                self.tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.tmp_path = None
+
+
+class StagingSession:
+    """一次 SETATTR 操作的暂存会话：记账内存+磁盘合计用量与峰值，结束即释放。"""
+
+    def __init__(self, staging_dir: Path, quota_bytes: int, spill_bytes: int) -> None:
+        self.staging_dir = staging_dir
+        self.quota_bytes = int(quota_bytes)
+        self.spill_bytes = int(spill_bytes)
+        self.memory_bytes = 0
+        self.disk_bytes = 0
+        self.peak_total = 0
+        self.peak_memory = 0
+        self.peak_disk = 0
+        self.spilled_to_disk = False
+        self.blobs: list[StagedBlob] = []
+        self.released = False
+
+    @property
+    def used_bytes(self) -> int:
+        return self.memory_bytes + self.disk_bytes
+
+    def _observe(self) -> None:
+        self.peak_total = max(self.peak_total, self.used_bytes)
+        self.peak_memory = max(self.peak_memory, self.memory_bytes)
+        self.peak_disk = max(self.peak_disk, self.disk_bytes)
+
+    def reserve(self, nbytes: int) -> None:
+        """改动前的额度预检：累计（内存+磁盘）不得超过本次填写的上限。"""
+        if nbytes < 0:
+            raise StagingQuotaError(nbytes, self.quota_bytes, self.used_bytes)
+        if self.used_bytes + nbytes > self.quota_bytes:
+            raise StagingQuotaError(nbytes, self.quota_bytes, self.used_bytes)
+
+    def stage(self, data: bytes) -> StagedBlob:
+        """把一段正文放入暂存区并记账；超阈值的块落盘。"""
+        self.reserve(len(data))
+        if len(data) <= self.spill_bytes:
+            blob = StagedBlob(data=data, tmp_path=None, size=len(data),
+                              memory_bytes=len(data), disk_bytes=0)
+            self.memory_bytes += len(data)
+        else:
+            self.staging_dir.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix="setattr-backup-", suffix=".bin", dir=str(self.staging_dir))
+            tmp_path = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            blob = StagedBlob(data=None, tmp_path=tmp_path, size=len(data),
+                              memory_bytes=0, disk_bytes=len(data))
+            self.disk_bytes += len(data)
+            self.spilled_to_disk = True
+        self.blobs.append(blob)
+        self._observe()
+        return blob
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "quota_bytes": self.quota_bytes,
+            "used_bytes_now": self.used_bytes,
+            "peak_bytes": self.peak_total,
+            "peak_memory_bytes": self.peak_memory,
+            "peak_disk_bytes": self.peak_disk,
+            "memory_bytes_now": self.memory_bytes,
+            "disk_bytes_now": self.disk_bytes,
+            "spilled_to_disk": self.spilled_to_disk,
+            "blobs": len(self.blobs),
+            "released": self.released,
+            "accounting": "内存缓冲 + 磁盘临时文件字节数合计；peak_* 为操作期间高水位",
+        }
+
+    def release(self) -> dict[str, Any]:
+        """操作结束（成功/失败/回滚后）释放全部暂存并返回最终峰值统计。"""
+        stats = self.stats()
+        for blob in self.blobs:
+            blob.release()
+        self.blobs.clear()
+        self.memory_bytes = 0
+        self.disk_bytes = 0
+        self.released = True
+        stats["used_bytes_now"] = 0
+        stats["memory_bytes_now"] = 0
+        stats["disk_bytes_now"] = 0
+        stats["released"] = True
+        return stats
+
+
+class StagingLedger:
+    """引擎级暂存目录管理：启动时清理上次进程残留的临时备份。"""
+
+    def __init__(self, state_dir: str | Path, quota_default: int, spill_bytes: int) -> None:
+        self.staging_dir = Path(state_dir) / STAGING_DIRNAME
+        self.quota_default = quota_default
+        self.spill_bytes = spill_bytes
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        # 单 worker 部署：启动时没有进行中的 SETATTR，残留临时文件可安全清理。
+        for child in self.staging_dir.iterdir():
+            if child.is_file() and child.name.startswith("setattr-backup-"):
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+        self.last_peak_bytes = 0
+        self.last_quota_bytes = quota_default
+        self.last_spilled = False
+
+    def new_session(self, quota_bytes: int | None) -> StagingSession:
+        if quota_bytes is None:
+            quota = self.quota_default
+        else:
+            try:
+                quota = int(quota_bytes)
+            except (TypeError, ValueError) as exc:
+                raise SimHttpError(400, f"暂存额度必须是整数字节: {quota_bytes!r}", NFS3ERR_INVAL) from exc
+        if quota < 0:
+            raise SimHttpError(400, "暂存额度不能为负数", NFS3ERR_INVAL)
+        if quota > MAX_STAGING_QUOTA:
+            raise SimHttpError(
+                400,
+                f"暂存额度上限为 {MAX_STAGING_QUOTA} 字节（64 MiB），收到 {quota}",
+                NFS3ERR_INVAL,
+            )
+        self.last_quota_bytes = quota
+        return StagingSession(self.staging_dir, quota, self.spill_bytes)
+
+    def remember_peak(self, stats: dict[str, Any]) -> None:
+        self.last_peak_bytes = max(self.last_peak_bytes, int(stats.get("peak_bytes", 0)))
+        self.last_spilled = bool(stats.get("spilled_to_disk"))
+
+    def status(self) -> dict[str, Any]:
+        try:
+            disk_files = [p for p in self.staging_dir.iterdir() if p.is_file()]
+            disk_now = sum(p.stat().st_size for p in disk_files)
+        except OSError:
+            disk_files, disk_now = [], 0
+        return {
+            "staging_dir": str(self.staging_dir),
+            "quota_default_bytes": self.quota_default,
+            "spill_threshold_bytes": self.spill_bytes,
+            "disk_temp_files": len(disk_files),
+            "disk_bytes_now": disk_now,
+            "last_quota_bytes": self.last_quota_bytes,
+            "last_peak_bytes": self.last_peak_bytes,
+            "last_spilled_to_disk": self.last_spilled,
+        }
+
+
 class NfsSim:
     """演练引擎：持有真实导出目录、目录代际、游标快照与事件日志。"""
 
@@ -248,6 +570,8 @@ class NfsSim:
         seed_dir: str | Path,
         default_policy: str = POLICY_STRICT,
         page_size: int = DEFAULT_PAGE_SIZE,
+        staging_quota: int = DEFAULT_STAGING_QUOTA,
+        staging_spill: int = DEFAULT_STAGING_SPILL_BYTES,
     ) -> None:
         self.export_dir = Path(export_dir)
         self.state_dir = Path(state_dir)
@@ -260,6 +584,9 @@ class NfsSim:
         self.events_path = self.state_dir / "events.jsonl"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.export_dir.mkdir(parents=True, exist_ok=True)
+
+        # SETATTR 暂存区（整文安全备份；内存/磁盘合计额度，按次会话记账）
+        self.staging = StagingLedger(self.state_dir, int(staging_quota), int(staging_spill))
 
         self.dir_version = 0
         self._load_meta()
@@ -319,16 +646,22 @@ class NfsSim:
     def public_config(self) -> dict[str, Any]:
         return {
             "service": "nfs-readdirplus-drill",
-            "nfs_protocol": "NFSv3 (RFC 1813) READDIRPLUS/LOOKUP/READ 语义演练",
+            "nfs_protocol": "NFSv3 (RFC 1813) READDIRPLUS/LOOKUP/READ/SETATTR 语义演练",
             "export_dir": str(self.export_dir),
             "state_dir": str(self.state_dir),
             "seed_dir": str(self.seed_dir),
             "default_policy": self.default_policy,
             "page_size_default": self.page_size,
             "page_size_max": MAX_PAGE_SIZE,
+            "staging_quota_default_bytes": self.staging.quota_default,
+            "staging_quota_max_bytes": MAX_STAGING_QUOTA,
+            "staging_spill_threshold_bytes": self.staging.spill_bytes,
+            "setattr_not_sync_code": NFS3ERR_NOT_SYNC,
             "scenario": SCENARIO,
             "nfs_status": {str(k): v for k, v in NFS_STATUS_NAME.items()},
             "verifier_format": "8 字节 opaque，hex 传输；tag=00 代际令牌，tag=10 快照令牌",
+            "setattr_guard": "SETATTR 携带 LOOKUP 所见 ctime 的 (seconds,nanoseconds) 作为 sattrguard3；"
+                             "ctime 不符（含等长覆盖）返回 NFS3ERR_NOT_SYNC(10002) 且不改文件",
         }
 
     def state_snapshot(self) -> dict[str, Any]:
@@ -342,6 +675,7 @@ class NfsSim:
                 "root_fh": encode_fh(root_st.st_dev, root_st.st_ino),
                 "root_fileid": root_st.st_ino,
                 "entries": self._live_entries(),
+                "staging": self.staging.status(),
                 "snapshots": [
                     {
                         "seq": s.seq,
@@ -617,7 +951,7 @@ class NfsSim:
             "rpc": {
                 "program": "NFS_PROGRAM",
                 "version": 3,
-                "procedure_number": 18,  # NFSPROC3_READDIRPLUS
+                "procedure_number": 17,  # NFSPROC3_READDIRPLUS（RFC 1813；FSSTAT=18）
                 "procedure": "READDIRPLUS",
             },
             "dir_fh": root_fh,
@@ -709,6 +1043,364 @@ class NfsSim:
                 ),
             }
 
+    # ------------------------------------------------------------- NFS SETATTR
+    def setattr(
+        self,
+        fh_hex: str,
+        guard_ctime: tuple[int, int] | dict[str, Any] | None = None,
+        size: int | None = None,
+        mtime: tuple[int, int] | dict[str, Any] | None = None,
+        fail_mtime: bool = False,
+        staging_quota_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """NFSv3 SETATTR(2) 演练：带 ctime 守卫修改文件长度与 mtime。
+
+        关键语义（对应题目备份恢复场景）：
+        - 句柄按 (dev, ino) 解析当前路径，与 READ/LOOKUP 同一套机制，
+          修改的是同一个 inode，成功后原句柄照常 READ；
+        - guard_ctime 是客户端 LOOKUP 时所见的 ctime（秒+纳秒），模拟
+          sattrguard3.ctime（check=TRUE）。当前 ctime 不符（任何写入/属性
+          修改都会推进 ctime，**包括等长覆盖**）一律 NFS3ERR_NOT_SYNC(10002)，
+          且在任何写操作之前返回，当前文件原封不动；
+        - 长度语义同 POSIX truncate/ftruncate：缩短保留前缀、扩长部分读为零；
+        - 操作前把整文备份进按额度记账的暂存区（内存+磁盘合计峰值），
+          额度不足在改动前拒绝；注入 fail_mtime 时，长度调整后、设置 mtime
+          前模拟故障，并用备份把大小/正文/mtime 恢复到操作开始状态；
+        - 整个“校验-暂存-改长度-改 mtime-（失败）回滚”在 self.lock 内完成，
+          而 READ/LOOKUP 也获取同一把锁，因此经本演练 API 的观察者不可能看到
+          “只改了长度或只改了时间”的中间状态。
+        """
+        with self.lock:
+            # --- 句柄解析（与 READ 相同的 inode 找回路径） ---
+            dev, ino = decode_fh(fh_hex)
+            current_name = self._find_name_by_inode(dev, ino)
+            if current_name is None:
+                raise NfsError(
+                    NFS3ERR_STALE,
+                    f"SETATTR: 句柄 (dev={dev}, ino={ino}) 对应的 inode 已不在导出目录中 -> NFS3ERR_STALE",
+                )
+            path = self._path_for(current_name)
+
+            # --- 参数解析与校验（时间一律秒 + 纳秒） ---
+            guard = parse_nfs_time3(guard_ctime, "sattrguard3.ctime")
+            if guard is None:
+                raise NfsError(
+                    NFS3ERR_INVAL,
+                    "SETATTR 必须携带 LOOKUP 所见 ctime 作为守卫 "
+                    "（guard_ctime={seconds,nanoseconds}，对应 sattrguard3 check=TRUE）",
+                )
+            mtime_target = parse_nfs_time3(mtime, "obj_attributes.mtime")
+
+            if size is not None and str(size).strip() == "":
+                size = None
+            new_size: int | None = None
+            if size is not None:
+                try:
+                    new_size = int(size)
+                except (TypeError, ValueError) as exc:
+                    raise NfsError(NFS3ERR_INVAL, f"size 必须是整数字节数: {size!r}") from exc
+                if new_size < 0:
+                    raise NfsError(NFS3ERR_INVAL, "size 不能为负数")
+                if new_size > MAX_SETATTR_SIZE_BYTES:
+                    raise NfsError(
+                        NFS3ERR_INVAL,
+                        f"演练限制：新长度 {new_size} 超过 {MAX_SETATTR_SIZE_BYTES} 字节上限",
+                    )
+            if fail_mtime and mtime_target is None:
+                raise SimHttpError(
+                    400, "模拟 mtime 设置失败（fail_mtime=true）要求同时给出目标 mtime", NFS3ERR_INVAL
+                )
+            if new_size is None and mtime_target is None:
+                raise NfsError(NFS3ERR_INVAL, "SETATTR 至少要设置 size 或 mtime 之一")
+
+            # --- 操作开始时的实际属性（回滚与“前后对比”的事实来源） ---
+            before_st = os.stat(path)
+            before_attrs = _attr_dict(before_st)
+            old_size = int(before_st.st_size)
+            before_atime_ns = int(before_st.st_atime_ns)
+            before_mtime_ns = int(before_st.st_mtime_ns)
+            cur_ctime = _ctime_tuple(before_st)
+
+            # --- ctime 条件检查：不匹配即 NOT_SYNC，文件保持现状 ---
+            if cur_ctime != guard:
+                self._append_event(
+                    "setattr-denied",
+                    f"SETATTR 被拒 NFS3ERR_NOT_SYNC：{current_name} 的 ctime 已变化"
+                    f"（守卫 {guard[0]}.{guard[1]:09d}，当前 {cur_ctime[0]}.{cur_ctime[1]:09d}）",
+                    {
+                        "name": current_name,
+                        "fh": fh_hex,
+                        "guard_ctime": {"seconds": guard[0], "nanoseconds": guard[1]},
+                        "current_ctime": {"seconds": cur_ctime[0], "nanoseconds": cur_ctime[1]},
+                        "current_size": old_size,
+                    },
+                )
+                raise NfsError(
+                    NFS3ERR_NOT_SYNC,
+                    f"ctime 守卫不匹配（NFS3ERR_NOT_SYNC=10002）：LOOKUP 所见 ctime="
+                    f"{guard[0]}.{guard[1]:09d}，但 {current_name} 当前 ctime="
+                    f"{cur_ctime[0]}.{cur_ctime[1]:09d}。查询后文件已被修改"
+                    "（任何内容/属性写入都会推进 ctime，包括等长覆盖）；"
+                    "本次 SETATTR 未执行任何写操作，当前文件完整保留。",
+                    details={
+                        "preserved": True,
+                        "procedure": "SETATTR",
+                        "name": current_name,
+                        "fh": fh_hex,
+                        "guard_ctime": {"seconds": guard[0], "nanoseconds": guard[1]},
+                        "current_ctime": {"seconds": cur_ctime[0], "nanoseconds": cur_ctime[1]},
+                        "current_attributes": before_attrs,
+                        "next_action": "重新 LOOKUP 取得最新句柄/ctime/属性后，再带新 ctime 发起 SETATTR",
+                    },
+                )
+
+            # --- 暂存会话与额度预检（额度不足在此提前拒绝，尚未改动文件） ---
+            session = self.staging.new_session(staging_quota_bytes)
+            try:
+                try:
+                    # 整文备份所需字节 = 当前文件长度；纯检查，不记账。
+                    session.reserve(old_size)
+                except StagingQuotaError as quota_exc:
+                    self._append_event(
+                        "setattr-quota",
+                        f"SETATTR 额度不足提前拒绝：{current_name} 需要暂存 {old_size}B，"
+                        f"上限 {session.quota_bytes}B，文件未改动",
+                        {"name": current_name, "required": old_size, "quota": session.quota_bytes},
+                    )
+                    raise SimHttpError(413, str(quota_exc), NFS3ERR_NOSPC) from quota_exc
+
+                original_data = path.read_bytes()
+                blob = session.stage(original_data)  # 小文件内存 / 大文件落盘
+
+                size_change: dict[str, Any] | None = None
+                injected_fault: str | None = None
+                rollback_verify: dict[str, Any] | None = None
+
+                try:
+                    # 1) 先改长度（truncate：短截保留前缀；扩长产生零洞）
+                    if new_size is not None and new_size != old_size:
+                        os.truncate(path, new_size)
+                        size_change = {
+                            "before": old_size,
+                            "after": new_size,
+                            "delta": new_size - old_size,
+                            "shortened": new_size < old_size,
+                            "extension_zero_bytes": max(0, new_size - old_size),
+                            "prefix_preserved_bytes": min(old_size, new_size),
+                        }
+
+                    # 2) 再改 mtime（秒 + 纳秒；atime 保持操作前值）
+                    if mtime_target is not None:
+                        if fail_mtime:
+                            # 测试钩子：模拟“长度已调整，但设置 mtime 的系统调用失败”。
+                            injected_fault = "set-mtime"
+                            raise _InjectedSetattrFault(
+                                f"注入故障：长度已调整为 {new_size} 字节，"
+                                f"但设置 mtime={mtime_target[0]}.{mtime_target[1]:09d} 的操作失败"
+                            )
+                        mtime_ns = mtime_target[0] * NSEC_PER_SECOND + mtime_target[1]
+                        os.utime(path, ns=(before_atime_ns, mtime_ns))
+                        mtime_applied_target = mtime_target
+                except _InjectedSetattrFault as fault:
+                    # --- 故障回滚：用暂存整文恢复大小、正文与 mtime（同 inode/句柄） ---
+                    rollback_verify = self._rollback_setattr_file(
+                        path, original_data, old_size, before_atime_ns, before_mtime_ns
+                    )
+                    after_rb_st = os.stat(path)
+                    staging_stats = session.release()
+                    self.staging.remember_peak(staging_stats)
+                    self._append_event(
+                        "setattr-rollback",
+                        f"SETATTR 注入故障并回滚：{current_name} 已恢复到操作开始状态"
+                        f"（size={rollback_verify['size']}，正文一致={rollback_verify['content_match']}，"
+                        f"mtime={rollback_verify['mtime_seconds']}.{rollback_verify['mtime_nanoseconds']:09d}）；"
+                        f"暂存峰值 {staging_stats['peak_bytes']}B 已释放",
+                        {
+                            "name": current_name,
+                            "injected_failure": injected_fault,
+                            "size_change": size_change,
+                            "rollback_verify": rollback_verify,
+                            "staging": staging_stats,
+                        },
+                    )
+                    raise NfsError(
+                        NFS3ERR_IO,
+                        f"SETATTR 失败（{fault}）。已执行回滚：{current_name} 的大小、正文、mtime "
+                        "均恢复到本次操作开始时的值；原句柄仍指向同一 inode。",
+                        details={
+                            "ok": False,
+                            "rolled_back": True,
+                            "injected_failure": injected_fault,
+                            "procedure": "SETATTR",
+                            "name": current_name,
+                            "fh": fh_hex,
+                            "guard_ctime": {"seconds": guard[0], "nanoseconds": guard[1]},
+                            "requested": {
+                                "size": new_size,
+                                "mtime": (
+                                    {"seconds": mtime_target[0], "nanoseconds": mtime_target[1]}
+                                    if mtime_target else None
+                                ),
+                                "fail_mtime": True,
+                                "staging_quota_bytes": session.quota_bytes,
+                            },
+                            "size_change_applied_then_rolled_back": size_change,
+                            "before_attributes": before_attrs,
+                            "after_attributes": _attr_dict(after_rb_st),
+                            "rollback_verify": rollback_verify,
+                            "staging": staging_stats,
+                            "atomicity": "回滚与改动在同一把引擎锁内完成，READ/LOOKUP 看不到中间状态",
+                        },
+                    ) from fault
+                except OSError as exc:
+                    # 真实系统调用错误同样尝试回滚，保证“失败恢复操作开始状态”。
+                    try:
+                        rollback_verify = self._rollback_setattr_file(
+                            path, original_data, old_size, before_atime_ns, before_mtime_ns
+                        )
+                    except OSError as rb_exc:
+                        self._append_event("setattr-rollback-error",
+                                           f"SETATTR 失败且回滚也失败: {exc}; rollback: {rb_exc}",
+                                           {"name": current_name})
+                        raise NfsError(NFS3ERR_IO, f"SETATTR 失败且回滚失败: {exc}") from exc
+                    after_rb_st = os.stat(path)
+                    staging_stats = session.release()
+                    self.staging.remember_peak(staging_stats)
+                    raise NfsError(
+                        NFS3ERR_IO,
+                        f"SETATTR 系统调用失败: {exc}；已回滚到操作开始状态",
+                        details={
+                            "ok": False, "rolled_back": True, "injected_failure": None,
+                            "procedure": "SETATTR", "name": current_name, "fh": fh_hex,
+                            "before_attributes": before_attrs,
+                            "after_attributes": _attr_dict(after_rb_st),
+                            "rollback_verify": rollback_verify,
+                            "staging": staging_stats,
+                        },
+                    ) from exc
+
+                # --- 成功：读取操作后实际属性并核对请求值 ---
+                after_st = os.stat(path)
+                after_attrs = _attr_dict(after_st)
+                after_mtime = _mtime_tuple(after_st)
+                size_verified = new_size is None or after_st.st_size == new_size
+                mtime_verified = mtime_target is None or after_mtime == mtime_target
+                staging_stats = session.release()
+                self.staging.remember_peak(staging_stats)
+
+                self._append_event(
+                    "setattr",
+                    f"SETATTR 成功：{current_name} size {old_size}->{after_st.st_size}，"
+                    f"mtime -> {after_mtime[0]}.{after_mtime[1]:09d}（ctime 由内核推进）；"
+                    f"暂存峰值 {staging_stats['peak_bytes']}B（内存 {staging_stats['peak_memory_bytes']}/"
+                    f"磁盘 {staging_stats['peak_disk_bytes']}），已释放",
+                    {
+                        "name": current_name,
+                        "fh": fh_hex,
+                        "guard_matched": True,
+                        "size_change": size_change,
+                        "mtime_requested": (
+                            {"seconds": mtime_target[0], "nanoseconds": mtime_target[1]}
+                            if mtime_target else None
+                        ),
+                        "staging_peak": staging_stats["peak_bytes"],
+                    },
+                )
+                return {
+                    "status": NFS3_OK,
+                    "status_name": NFS_STATUS_NAME[NFS3_OK],
+                    "procedure": "SETATTR",
+                    "rpc": {
+                        "program": "NFS_PROGRAM",
+                        "version": 3,
+                        "procedure_number": 2,  # NFSPROC3_SETATTR（RFC 1813）
+                        "procedure": "SETATTR",
+                    },
+                    "fh": fh_hex,
+                    "resolved_name": current_name,
+                    "fileid": after_st.st_ino,
+                    "handle_preserved": True,
+                    "guard": {
+                        "check": True,
+                        "ctime": {"seconds": guard[0], "nanoseconds": guard[1]},
+                        "matched": True,
+                    },
+                    "requested": {
+                        "size": new_size,
+                        "mtime": (
+                            {"seconds": mtime_target[0], "nanoseconds": mtime_target[1]}
+                            if mtime_target else None
+                        ),
+                        "fail_mtime": bool(fail_mtime),
+                        "staging_quota_bytes": session.quota_bytes,
+                    },
+                    "size_change": size_change,
+                    "mtime_change": {
+                        "before": _nfs_time(before_st),
+                        "requested": (
+                            {"seconds": mtime_target[0], "nanoseconds": mtime_target[1]}
+                            if mtime_target else None
+                        ),
+                        "after": _nfs_time(after_st),
+                        "verified": mtime_verified,
+                    },
+                    "before_attributes": before_attrs,
+                    "after_attributes": after_attrs,
+                    "verification": {"size_verified": size_verified, "mtime_verified": mtime_verified},
+                    "staging": staging_stats,
+                    "rolled_back": False,
+                    "atomicity": (
+                        "SETATTR 的守卫检查、长度/mtime 修改与回滚均在引擎单锁临界区内完成；"
+                        "并发经 API 的 READ/LOOKUP 只会看到操作前或操作后的完整属性，"
+                        "看不到长度与 mtime 只改其一的中间状态"
+                    ),
+                    "message": (
+                        f"已按 ctime 守卫完成 SETATTR：{current_name} 长度 {old_size}->"
+                        f"{after_st.st_size}，mtime 已设为 "
+                        f"{after_mtime[0]}.{after_mtime[1]:09d}；同 inode 原句柄继续可用；"
+                        f"暂存峰值 {staging_stats['peak_bytes']}B 已释放"
+                    ),
+                }
+            finally:
+                # 兜底：任何未显式 release 的路径都释放暂存临时文件/内存引用。
+                if not session.released:
+                    session.release()
+
+    @staticmethod
+    def _rollback_setattr_file(
+        path: Path,
+        data: bytes,
+        original_size: int,
+        original_atime_ns: int,
+        original_mtime_ns: int,
+    ) -> dict[str, Any]:
+        """把文件正文/长度恢复为备份时状态，并还原 mtime（秒+纳秒）。返回核对结果。"""
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            view = memoryview(data)
+            while view:
+                written = fh.write(view)
+                if not written:
+                    raise OSError("回滚写正文时短写")
+                view = view[written:]
+            fh.truncate(original_size)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.utime(path, ns=(original_atime_ns, original_mtime_ns))
+        st = os.stat(path)
+        restored = path.read_bytes()
+        return {
+            "size": int(st.st_size),
+            "expected_size": original_size,
+            "size_match": st.st_size == original_size,
+            "content_match": restored == data,
+            "mtime_seconds": int(st.st_mtime_ns // NSEC_PER_SECOND),
+            "mtime_nanoseconds": int(st.st_mtime_ns % NSEC_PER_SECOND),
+            "expected_mtime_seconds": int(original_mtime_ns // NSEC_PER_SECOND),
+            "expected_mtime_nanoseconds": int(original_mtime_ns % NSEC_PER_SECOND),
+            "mtime_match": st.st_mtime_ns == original_mtime_ns,
+        }
+
     # ------------------------------------------------------------- mutations
     def rename(self, src: str, dst: str, overwrite: bool = False) -> dict[str, Any]:
         with self.lock:
@@ -795,6 +1487,35 @@ class NfsSim:
                 "entry": self._entry_dict(name, None, st),
                 "dir_version": self.dir_version,
                 "message": f"已覆盖写入 {name}（{st.st_size} 字节）；文件内容变、目录项不变，目录代际不变",
+            }
+
+    def remove_file(self, name: str) -> dict[str, Any]:
+        """NFSv3 REMOVE(12) 的演练映射：删除导出目录中的普通文件/符号链接。
+
+        供 SETATTR 自检清理专用文件使用；删除目录项会 bump 目录代际。
+        """
+        with self.lock:
+            name = self._validate_name(name)
+            path = self._path_for(name)
+            if not path.exists() and not path.is_symlink():
+                raise SimHttpError(404, f"删除目标 {name!r} 不存在（NFS3ERR_NOENT）", NFS3ERR_NOENT)
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode) and not path.is_symlink():
+                raise SimHttpError(
+                    409, f"{name!r} 是目录；REMOVE 只删普通文件/链接，目录请用 RMDIR",
+                    NFS3ERR_ISDIR,
+                )
+            removed_fh = encode_fh(st.st_dev, st.st_ino)
+            path.unlink()
+            self._bump_version("remove", {"name": name, "fh": removed_fh, "fileid": st.st_ino})
+            return {
+                "ok": True,
+                "op": "REMOVE",
+                "name": name,
+                "removed_handle": removed_fh,
+                "fileid": st.st_ino,
+                "dir_version": self.dir_version,
+                "message": f"已删除 {name}（inode {st.st_ino}）；目录代际 -> {self.dir_version}",
             }
 
     def reset(self) -> dict[str, Any]:

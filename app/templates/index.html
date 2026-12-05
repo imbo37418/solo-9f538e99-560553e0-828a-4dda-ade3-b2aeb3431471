@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NFSv3 READDIRPLUS 分批扫描演练台</title>
+  <title>NFSv3 READDIRPLUS / SETATTR 演练台</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
@@ -11,8 +11,8 @@
   <div class="brand">
     <span class="logo">📂</span>
     <div>
-      <h1>NFSv3 READDIRPLUS 分批扫描 · 本地演练台</h1>
-      <p class="sub">Flask 模拟 RFC 1813 语义：文件名排序分页 · 成对 cookie + cookieverf 续读 · 改名/复用后旧句柄读原文件 · BAD_COOKIE 重扫 vs 快照一致续读</p>
+      <h1>NFSv3 共享目录演练台 · READDIRPLUS 分批扫描 + SETATTR 归档修正</h1>
+      <p class="sub">Flask 模拟 RFC 1813 语义：文件名排序分页 · 成对 cookie+cookieverf · 改名/复用后旧句柄读原文件 · BAD_COOKIE vs 快照续读；<strong>LOOKUP 取 ctime 守卫 → SETATTR 修正长度与 mtime（秒/纳秒）</strong>，过期条件返回 NFS3ERR_NOT_SYNC，暂存额度记账、故障回滚</p>
     </div>
   </div>
   <div class="health" id="health-badge">
@@ -68,11 +68,11 @@
             <th class="col-id">fileid (inode)</th>
             <th class="col-fh">文件句柄 nfs_fh3（hex）</th>
             <th class="col-size">大小</th>
-            <th class="col-op">READ</th>
+            <th class="col-op">READ / SETATTR</th>
           </tr>
         </thead>
         <tbody id="entries-body">
-          <tr class="placeholder"><td colspan="6">点击「开始 / 回到首页」发起第一次 READDIRPLUS（样例 a、b、c、d，每页 2 条）。</td></tr>
+          <tr class="placeholder"><td colspan="6">点击「开始 / 回到首页」发起第一次 READDIRPLUS（样例 a、b、c、d，每页 2 条）。每行可直接 READ 正文，或把名字送入③ SETATTR 面板自动 LOOKUP。</td></tr>
         </tbody>
       </table>
     </div>
@@ -139,8 +139,77 @@
     </div>
   </section>
 
+  <!-- ===================== 新卡片：NFSv3 SETATTR ===================== -->
+  <section class="card" id="setattr-card">
+    <div class="card-head">
+      <h2>③ NFSv3 SETATTR · 按归档记录修正长度与 mtime</h2>
+      <span class="tl-tag" id="setattr-status-tag">未执行</span>
+    </div>
+    <p class="hint">备份恢复程序按归档记录修正共享文件的<strong>字节长度</strong>与<strong>mtime（秒+纳秒）</strong>。
+      先 <code>LOOKUP</code> 取句柄与所见 <code>ctime</code>，再把该 ctime 作为
+      <code>sattrguard3</code> 条件随 SETATTR 上送；查询后文件被其他客户端改过
+      （<strong>包括等长覆盖</strong>）时 ctime 必变，旧条件返回
+      <code>NFS3ERR_NOT_SYNC(10002)</code>，当前文件保留。成功时截短保留前缀、扩长部分读为零，原句柄照常可用。</p>
+
+    <div class="sa-block">
+      <h3>A. LOOKUP 取句柄与 ctime（条件来源）</h3>
+      <div class="form-row">
+        <input id="sa-name" value="a" placeholder="文件名（导出目录内的名字，如 a）" style="max-width:260px">
+        <button class="btn primary" id="btn-sa-lookup" type="button">LOOKUP 载入</button>
+        <span class="hint" id="sa-lookup-state">尚未 LOOKUP</span>
+      </div>
+      <div class="sa-grid">
+        <label class="sa-field"><span>守卫 ctime · seconds（LOOKUP 所见，可手改模拟失配）</span>
+          <input id="sa-guard-sec" type="number" min="0" max="4294967295" step="1" placeholder="—"></label>
+        <label class="sa-field"><span>守卫 ctime · nanoseconds（0–999999999）</span>
+          <input id="sa-guard-nsec" type="number" min="0" max="999999999" step="1" placeholder="—"></label>
+        <div class="sa-field sa-field-wide">
+          <span>LOOKUP 实际属性摘要</span>
+          <div id="sa-attr-summary" class="sa-attr-summary"><span class="hint">点击「LOOKUP 载入」后显示 fh / size / mtime / ctime。</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sa-block">
+      <h3>B. 归档目标值 + 额外暂存正文额度（内存与磁盘合计）</h3>
+      <div class="sa-grid">
+        <label class="sa-field"><span>新字节长度 size3（留空 = 不改长度）</span>
+          <input id="sa-size" type="number" min="0" max="67108864" step="1" placeholder="例如 128"></label>
+        <label class="sa-field"><span>目标 mtime · seconds（uint32 秒）</span>
+          <input id="sa-mtime-sec" type="number" min="0" max="4294967295" step="1" placeholder="1700000000"></label>
+        <label class="sa-field"><span>目标 mtime · nanoseconds</span>
+          <input id="sa-mtime-nsec" type="number" min="0" max="999999999" step="1" value="0"></label>
+        <label class="sa-field"><span>暂存正文字节上限（内存+磁盘合计）</span>
+          <input id="sa-quota" type="number" min="0" max="67108864" step="1024"
+                 value="{{ config_json.staging_quota_default_bytes }}"></label>
+      </div>
+      <div class="form-row sa-preset-row">
+        <span class="hint">额度快捷：</span>
+        <button type="button" class="btn ghost small sa-quota-preset" data-quota="1024">1 KiB</button>
+        <button type="button" class="btn ghost small sa-quota-preset" data-quota="65536">64 KiB</button>
+        <button type="button" class="btn ghost small sa-quota-preset" data-quota="262144">256 KiB</button>
+        <button type="button" class="btn ghost small sa-quota-preset" data-quota="1048576">1 MiB</button>
+        <span class="sa-divider"></span>
+        <button type="button" class="btn ghost small" id="btn-sa-now">mtime 填当前时间</button>
+        <button type="button" class="btn ghost small" id="btn-sa-keep-mtime">mtime 保持 LOOKUP 所见</button>
+      </div>
+      <label class="sa-check"><input type="checkbox" id="sa-fail-mtime">
+        故障注入：<strong>调整长度之后、设置 mtime 时模拟失败</strong>（引擎用暂存备份回滚大小/正文/mtime，回包附回滚核对）</label>
+      <div class="form-row">
+        <button class="btn primary" id="btn-sa-submit" type="button">⚙ 执行 SETATTR（带 ctime 守卫）</button>
+        <button class="btn success" id="btn-sa-selftest" type="button">🧪 SETATTR 三分支自检（等长覆盖拒绝 · 缩短后失败回滚 · 扩长零填充）</button>
+      </div>
+      <div id="sa-timeline" class="timeline sa-timeline"></div>
+    </div>
+
+    <div id="sa-result" class="sa-result">
+      <p class="hint">回包附<strong>操作前后的实际属性</strong>（size、mtime 秒/纳秒、ctime 秒/纳秒）、
+        暂存<strong>实际峰值</strong>（内存峰值 + 磁盘峰值/合计）与释放状态；NOT_SYNC、额度不足、注入回滚也在此完整展示。</p>
+    </div>
+  </section>
+
   <section class="card">
-    <div class="card-head"><h2>③ 凭句柄读文件（NFS READ）</h2></div>
+    <div class="card-head"><h2>④ 凭句柄读文件（NFS READ）</h2></div>
     <div class="form-row">
       <input id="read-fh" placeholder="粘贴 nfs_fh3 hex，或点击上表「读正文」">
       <button class="btn primary" id="btn-read-fh">READ</button>
@@ -151,7 +220,7 @@
   </section>
 
   <section class="card">
-    <div class="card-head"><h2>④ 目录版本 / 快照 / 事件</h2>
+    <div class="card-head"><h2>⑤ 目录版本 / 快照 / 暂存 / 事件</h2>
       <button class="btn ghost small" id="btn-refresh-state">刷新</button>
     </div>
     <div class="state-grid">
@@ -163,8 +232,9 @@
         </table>
       </div>
       <div>
-        <h3>冻结中的扫描快照</h3>
+        <h3>冻结中的扫描快照 / SETATTR 暂存区</h3>
         <div id="snap-list" class="snap-list"><p class="hint">暂无快照（选择「快照一致扫描」并开始后出现）。</p></div>
+        <div id="staging-status" class="staging-status"><p class="hint">SETATTR 暂存区状态加载中…</p></div>
       </div>
     </div>
     <h3>操作事件流</h3>
@@ -173,7 +243,7 @@
 </main>
 
 <footer class="footer">
-  <p>启动：<code>docker compose up --build</code> → http://localhost:8000 ｜ 无头实测：<code>python3 scripts/run_scenario.py</code> ｜ 文档：<code>docs/实现说明.md</code>、<code>docs/实测记录.md</code></p>
+  <p>启动：<code>docker compose up --build</code> → http://localhost:8000 ｜ 只读演练实测：<code>python3 scripts/run_scenario.py</code> ｜ SETATTR 三分支自测：<code>python3 scripts/run_setattr_check.py</code> ｜ 文档：<code>docs/实现说明.md</code>、<code>docs/实测记录.md</code>、<code>docs/SETATTR实测记录.md</code></p>
 </footer>
 
 <script id="boot-config" type="application/json">{{ config_json | tojson }}</script>

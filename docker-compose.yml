@@ -1,8 +1,11 @@
 # NFSv3 READDIRPLUS 本地演练 —— Docker Compose 启动
 # 用法：docker compose up --build
 # 网页：http://localhost:8000
-# 无头场景脚本（容器内）：docker compose exec web python scripts/run_scenario.py
+# 备份恢复 SETATTR 演练（NFSv3 SETATTR + ctime 守卫 + 暂存额度/回滚）：
+# 无头七组用例自测（容器内）：docker compose exec web python scripts/run_setattr_check.py --out /data/SETATTR实测记录.md
+# 无头场景脚本（容器内）：docker compose exec web python scripts/run_scenario.py --out /data/实测记录.md
 # 无头场景脚本（宿主机，仅需 Python3 标准库）：python3 scripts/run_scenario.py
+# SETATTR 自测（宿主机）：python3 scripts/run_setattr_check.py
 services:
   web:
     build: .
@@ -23,6 +26,10 @@ services:
       #   snapshot 快照一致扫描，旧 cookie+verifier 继续取同一版原列表
       NFS_SCAN_POLICY: strict
       NFS_PAGE_SIZE: "2"
+      # SETATTR 暂存区默认额度（字节，内存+磁盘合计记账；网页表单可按次覆盖）
+      NFS_STAGING_QUOTA: "1048576"
+      # 单个暂存备份块超过该字节数即落盘到 /data/state/staging
+      NFS_STAGING_SPILL_BYTES: "65536"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
       interval: 10s
